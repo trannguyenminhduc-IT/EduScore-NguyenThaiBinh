@@ -75,6 +75,7 @@ a{color:var(--blue-600);text-decoration:none;font-weight:600}
 .btn:disabled{opacity:.6;cursor:not-allowed}
 .btn-primary{background:linear-gradient(135deg,var(--blue-600),var(--blue-700));color:#fff;box-shadow:0 4px 12px -4px rgba(37,99,235,.5)}
 .btn-danger{background:#fff;color:var(--red-600);border:2px solid var(--red-600)}
+.btn-warn{background:var(--amber-100);color:#92400e;border:2px solid #fbbf24}
 .btn-ghost{background:var(--slate-100);color:var(--slate-700);border:1px solid var(--slate-200)}
 .btn:hover{filter:brightness(1.05)}
 .btn svg{width:16px;height:16px}
@@ -195,6 +196,7 @@ footer{text-align:center;padding:18px;font-size:11.5px;color:var(--slate-400)}
 
   <div class="wrap">
     <div class="banner warn" id="bannerMacDinh">⚠️ Bạn đang dùng mật khẩu mặc định — hãy đổi mật khẩu ngay trong mục bên dưới.</div>
+    <div class="banner warn" id="bannerBaoTri">🚧 Đang BẬT chế độ bảo trì — mọi trang phía người dùng trả về lỗi 404. Trang quản trị này vẫn hoạt động bình thường.</div>
 
     <div class="stats">
       <div class="stat"><div class="n" id="stKhoi">0</div><div class="l">Khối</div></div>
@@ -258,6 +260,25 @@ footer{text-align:center;padding:18px;font-size:11.5px;color:var(--slate-400)}
         <button class="btn btn-primary" id="btnDongBo" onclick="dongBoNgay()">Đồng bộ ngay</button>
         <button class="btn btn-ghost" id="btnSuaFont" onclick="suaFontToanBo()">Sửa lỗi font trong Sheet</button>
         <span class="help" id="congCuHelp"></span>
+      </div>
+    </div>
+
+    <!-- Chế độ bảo trì -->
+    <div class="card" id="cardBaoTri">
+      <h2>🚧 Chế độ bảo trì</h2>
+      <div class="sub">
+        Khi bật, <b>toàn bộ trang phía người dùng</b> (trang tra cứu và mọi yêu cầu tra điểm)
+        sẽ trả về lỗi <b>404</b>. Trang quản trị này vẫn truy cập và đăng nhập bình thường.
+        Trạng thái được lưu trong Google Sheet nên không mất khi tải lại trang hay triển khai lại.
+      </div>
+      <div class="form-actions">
+        <button class="btn btn-warn" id="btnBaoTri" onclick="doiBaoTri()">Bật bảo trì</button>
+        <span class="help" id="baoTriHelp"></span>
+      </div>
+      <div class="help" style="margin-top:12px">
+        Đường dẫn vào trang quản trị (lưu lại để dùng khi trang tra cứu đang 404):
+        <code id="linkAdmin" style="font-size:12.5px"></code>
+        <button class="btn-mini" onclick="chepLinkAdmin()">Sao chép</button>
       </div>
     </div>
 
@@ -388,6 +409,7 @@ const CONFIG = {
 
 const $ = (id) => document.getElementById(id);
 let TOKEN = null;
+let DANG_BAO_TRI = false;
 
 /* Gán text an toàn: bỏ qua nếu phần tử không còn trên trang (tránh vỡ cả trang) */
 function datText(id, giaTri){
@@ -506,6 +528,7 @@ function vaoBangDieuKhien(macDinh){
   $('loginView').classList.add('hidden');
   $('adminView').classList.remove('hidden');
   $('bannerMacDinh').classList.toggle('show', !!macDinh);
+  dienLinkAdmin();
   taiDuLieu();
 }
 
@@ -534,6 +557,8 @@ async function taiDuLieu(){
     datText('stHS', tk.soHocSinh ?? 0);
     const btnSheet = $('btnOpenSheet');
     if (btnSheet) btnSheet.href = d.sheetUrl || '#';
+    // Trạng thái bảo trì cập nhật trước, để nút luôn đúng dù phần khác vẽ lỗi
+    veBaoTri(!!d.baoTri);
     veDanhMuc(d.danhMuc);
     veBaoCao(d.baoCao);
     // cấu hình
@@ -793,6 +818,64 @@ async function luuGvcn(){
     }
   } catch(e){ console.error(e); toast('err','Không kết nối được máy chủ.'); }
   finally { $('btnGvcn').disabled = false; }
+}
+
+/* ================= CHẾ ĐỘ BẢO TRÌ ================= */
+
+/** Cập nhật nút + banner theo trạng thái hiện tại */
+function veBaoTri(bat){
+  DANG_BAO_TRI = !!bat;
+  const btn = $('btnBaoTri');
+  if (btn){
+    btn.textContent = DANG_BAO_TRI ? 'Tắt bảo trì (mở lại trang tra cứu)' : 'Bật bảo trì';
+    btn.className = 'btn ' + (DANG_BAO_TRI ? 'btn-primary' : 'btn-warn');
+  }
+  const help = $('baoTriHelp');
+  if (help){
+    help.innerHTML = DANG_BAO_TRI
+      ? '🔴 <b>Đang bảo trì.</b> Học sinh thấy lỗi 404; trang quản trị này vẫn dùng bình thường.'
+      : '🟢 Trang tra cứu đang hoạt động bình thường.';
+  }
+  const banner = $('bannerBaoTri');
+  if (banner) banner.classList.toggle('show', DANG_BAO_TRI);
+}
+
+async function doiBaoTri(){
+  const bat = !DANG_BAO_TRI;
+  const cauHoi = bat
+    ? 'BẬT chế độ bảo trì?\n\nToàn bộ trang phía người dùng (trang tra cứu và mọi yêu cầu tra điểm) sẽ trả về lỗi 404 cho tới khi bạn tắt.\n\nTrang quản trị này vẫn truy cập và đăng nhập bình thường.'
+    : 'TẮT chế độ bảo trì và mở lại trang tra cứu cho học sinh?';
+  if (!confirm(cauHoi)) return;
+
+  const btn = $('btnBaoTri');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiPost('maintenance', { bat: bat ? '1' : '0' });
+    if (!xuLyKetQua(res)) return;
+    veBaoTri(res.baoTri === undefined ? bat : res.baoTri);
+    toast('ok', suaFont(res.msg || (bat ? 'Đã bật bảo trì.' : 'Đã tắt bảo trì.')));
+  } catch(e){
+    console.error(e);
+    toast('err', 'Không đổi được trạng thái bảo trì. Kiểm tra mạng rồi thử lại.');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/** Hiện đường dẫn trang quản trị để lưu lại (trang tra cứu sẽ 404 khi bảo trì) */
+function dienLinkAdmin(){
+  const el = $('linkAdmin');
+  if (el) el.textContent = location.href.split('?')[0].split('#')[0];
+}
+
+function chepLinkAdmin(){
+  const url = location.href.split('?')[0].split('#')[0];
+  const xong = () => toast('ok', 'Đã sao chép đường dẫn trang quản trị.');
+  if (navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(url).then(xong, () => prompt('Sao chép đường dẫn trang quản trị:', url));
+  } else {
+    prompt('Sao chép đường dẫn trang quản trị:', url);
+  }
 }
 
 /* ================= CÔNG CỤ VẬN HÀNH ================= */

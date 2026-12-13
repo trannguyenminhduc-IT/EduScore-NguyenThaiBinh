@@ -43,6 +43,7 @@ const TAB = {
   GVCN:      'GVCN',       // Lop|GVCN|Email|DienThoai
   NHAT_KY:   'NHAT_KY',
   THONG_KE:  'THONG_KE',   // Báo cáo truy cập theo tháng (cho Ban giám hiệu)
+  XEP_HANG:  'XEP_HANG',   // Bảng hạng tính sẵn — để tra cứu không phải quét DIEM_TONG
 };
 
 /* Tiêu đề cột dùng chung — trước đây mảng này bị chép lại ở 6 chỗ */
@@ -55,6 +56,8 @@ const HEADER_GVCN     = ['Lop', 'GVCN', 'Email', 'DienThoai'];
 const HEADER_NHAT_KY  = ['ThoiGian', 'HanhDong', 'MaDinhDanh', 'HoTen', 'Lop', 'ChiTiet', 'Nguoi'];
 /* Báo cáo tháng: mỗi tháng 1 dòng */
 const HEADER_THONG_KE = ['Thang', 'LuotTraCuu', 'SoHocSinh', 'LuotDangNhap', 'CapNhat'];
+/* Bảng hạng dẫn xuất: tính 1 lần lúc đồng bộ, tra cứu chỉ đọc đúng 1 dòng */
+const HEADER_XEP_HANG = ['MaDinhDanh', 'HoTen', 'Lop', 'Khoi', 'TBM', 'SoMon', 'HangLop', 'SiSoLop', 'HangKhoi', 'SiSoKhoi'];
 
 const CAU_HINH_MAC_DINH = {
   TEN_TRUONG:  'Trường THCS Nguyễn Thái Bình',
@@ -81,7 +84,7 @@ const MAT_KHAU_MAC_DINH = 'ntb2027';
  */
 
 /** Phiên bản code — dùng để kiểm tra đã triển khai đúng bản chưa: ?action=version */
-const PHIEN_BAN = '2026-12-04.1';
+const PHIEN_BAN = '2026-12-13.5';
 
 /* ========================= ROUTER CHÍNH ========================= */
 
@@ -127,6 +130,13 @@ function thamSo(e) {
 function doGet(e) {
   const p = thamSo(e);
   try {
+    // Đang bảo trì: mọi yêu cầu KHÔNG phải admin đều trả 404.
+    // Ngoại lệ: đăng nhập admin, kiểm tra phiên bản, và config (trang tra cứu cần
+    // đọc cờ baoTri để biết phải hiển thị 404).
+    // action=version được kiểm tra trước để không phải mở Sheet khi chỉ hỏi phiên bản.
+    if (p.action !== 'version' && dangBaoTri() && !kiemTraToken(p.token) && !duocVaoKhiBaoTri(p.action)) {
+      return json(traVe404());
+    }
     if (p.action === 'version')   return json({ ok: true, phienBan: PHIEN_BAN });
     if (p.action === 'config')    return json(layCauHinhCongKhai());
     if (p.action === 'login')     return json(dangNhapAdmin(p.pw || ''));
@@ -142,8 +152,13 @@ function doGet(e) {
 function doPost(e) {
   const p = thamSo(e);
   try {
+    // Bảo trì: chỉ đăng nhập và các thao tác có token admin mới đi tiếp
+    if (p.action !== 'login' && dangBaoTri() && !kiemTraToken(p.token)) {
+      return json(traVe404());
+    }
     switch (p.action) {
       case 'login':          return json(dangNhapAdmin(p.pw || ''));
+      case 'maintenance':    return json(canBo(p.token, function () { return datBaoTri(laBat(p.bat)); }));
       case 'registrySave':   return json(canBo(p.token, function () { return luuDanhMuc(anJson(p.data)); }));
       case 'registryDelete': return json(canBo(p.token, function () { return xoaDanhMuc(p.tabName, p.xoaTab === '1'); }));
       case 'configSave':     return json(canBo(p.token, function () { return luuCauHinh(anJson(p.data)); }));
@@ -447,6 +462,9 @@ function tinhTbmToanTruong(ss, namHoc, hocKy) {
       ten: o.ten || 'Học sinh',
       lop: o.lop,
       khoi: o.khoi || khoiTuLop(o.lop),
+      // Giữ 2 chữ số thập phân (KHÔNG làm tròn về 1 số lẻ): 9.28 vẫn là 9.28,
+      // 9.25 vẫn là 9.25 — nhờ vậy phụ huynh nhìn là thấy ngay vì sao 9.28
+      // đứng trên 9.25. Việc xếp hạng dùng đúng giá trị đang hiển thị này.
       tbm: Math.round((tong / dem) * 100) / 100,
       soMon: dem,
     });
@@ -457,55 +475,250 @@ function tinhTbmToanTruong(ss, namHoc, hocKy) {
 
 /** Sắp xếp giảm dần theo TBM TỔNG và gán hạng (bằng điểm thì đồng hạng) */
 function xepHangDanhSach(ds) {
-  ds.sort(function (a, b) { return b.tbm - a.tbm || SAP_XEP_VI.compare(a.ten, b.ten); });
-  let hang = 0, diemTruoc = null;
-  ds.forEach(function (x, i) {
-    if (diemTruoc === null || x.tbm !== diemTruoc) { hang = i + 1; diemTruoc = x.tbm; }
-    x.hang = hang;
+  // So sánh theo ĐÚNG độ chính xác đang hiển thị (2 chữ số thập phân).
+  // Hiển thị 2 số lẻ và so đúng 2 số lẻ → "thấy bằng điểm" luôn đi với "đồng hạng",
+  // "thấy khác điểm" luôn đi với "khác hạng". Không còn mâu thuẫn cho phụ huynh.
+  const khoa = function (x) { return Math.round(Number(x.tbm) * 100); };
+
+  // Sắp xếp trên BẢN SAO: mỗi học sinh nằm trong cả mảng lớp và mảng khối,
+  // sắp xếp tại chỗ sẽ làm đảo danh sách đang dùng ở nơi khác.
+  const sap = ds.slice().sort(function (a, b) {
+    return (khoa(b) - khoa(a)) || SAP_XEP_VI.compare(a.ten, b.ten);
   });
-  return ds;
+  // Hạng gắn theo TỪNG PHẠM VI, không ghi lên object học sinh: cùng một object
+  // xuất hiện ở cả lớp và khối, nếu ghi x.hang thì hạng khối sẽ đè hạng lớp
+  // (đây chính là nguyên nhân hiện "129/41").
+  // Bằng điểm → ĐỒNG HẠNG (1, 1, 1, 4). Họ tên chỉ dùng để sắp thứ tự hiển thị.
+  let hang = 0, khoaTruoc = null;
+  sap.forEach(function (x, i) {
+    const k = khoa(x);
+    if (khoaTruoc === null || k !== khoaTruoc) { hang = i + 1; khoaTruoc = k; }
+    x.__hang = hang;
+  });
+  return sap;
+}
+
+/**
+ * Tính TOÀN BỘ bảng hạng (theo lớp và theo khối) từ DIEM_TONG.
+ * Dùng chung cho lúc đồng bộ (ghi sẵn xuống tab XEP_HANG) và lúc dự phòng,
+ * để hai đường không bao giờ cho ra kết quả khác nhau.
+ */
+function tinhBangHang(ss, namHoc, hocKy) {
+  const kq = tinhTbmToanTruong(ss, namHoc, hocKy);
+  const siSo = kq.siSo || {};
+
+  // MỖI học sinh chỉ thuộc ĐÚNG MỘT lớp và MỘT khối. Bảng điểm có thể ghi nhiều
+  // lớp cho cùng một mã (chuyển lớp, nhập nhầm, dữ liệu cũ); nếu để nguyên thì
+  // một em bị đếm nhiều lần và hạng vượt sĩ số (đúng hiện tượng "129/41").
+  // Ưu tiên lớp ghi trong HOSO (lớp hiện tại).
+  const lopCua = {};
+  const dsHoso = ss.getSheetByName(TAB.HOSO);
+  if (dsHoso && dsHoso.getLastRow() > 1) {
+    const rowsHs = dsHoso.getRange(2, 1, dsHoso.getLastRow() - 1, 4).getValues();
+    rowsHs.forEach(function (r) {
+      const m = normId(r[0]);
+      const l = String(r[3] || '').trim();
+      if (m && l && !lopCua[m]) lopCua[m] = l;
+    });
+  }
+
+  const theoLop = {}, theoKhoi = {};
+  const daGan = {};
+  kq.ds.forEach(function (x) {
+    if (daGan[x.ma]) return;
+    daGan[x.ma] = 1;
+    const l = lopCua[x.ma] || x.lop;
+    if (!l) return;
+    x.lop = l;
+    x.khoi = khoiTuLop(l) || x.khoi;
+    (theoLop[l] = theoLop[l] || []).push(x);
+    if (x.khoi) (theoKhoi[x.khoi] = theoKhoi[x.khoi] || []).push(x);
+  });
+
+  // Tách bản ghi riêng cho từng phạm vi (KHÔNG dùng chung object giữa lớp và khối)
+  const chuyen = function (ds) {
+    return xepHangDanhSach(ds).map(function (x) {
+      return { ma: x.ma, ten: x.ten, lop: x.lop, khoi: x.khoi, tbm: x.tbm, soMon: x.soMon, hang: x.__hang };
+    });
+  };
+
+  const lop = {}, khoi = {};
+  Object.keys(theoLop).forEach(function (l) { lop[l] = chuyen(theoLop[l]); });
+  Object.keys(theoKhoi).forEach(function (k) { khoi[k] = chuyen(theoKhoi[k]); });
+
+  // MẪU SỐ không bao giờ được nhỏ hơn số em thực sự có mặt trong bảng hạng.
+  // Sĩ số lấy từ HOSO, nhưng bảng điểm có thể chứa em chưa có hồ sơ (nhập điểm
+  // trước, hồ sơ bị xóa...) → nếu chỉ dùng sĩ số HOSO thì lại hiện "56/41".
+  const siSoLop = {}, siSoKhoi = {};
+  Object.keys(lop).forEach(function (l) {
+    siSoLop[l] = Math.max(siSo[l] || 0, lop[l].length);
+  });
+  Object.keys(khoi).forEach(function (k) {
+    const lops = {};
+    khoi[k].forEach(function (x) { if (x.lop) lops[x.lop] = 1; });
+    const tongSiSo = Object.keys(lops).reduce(function (s, l) { return s + (siSo[l] || 0); }, 0);
+    siSoKhoi[k] = Math.max(tongSiSo, khoi[k].length);
+  });
+
+  return { lop: lop, khoi: khoi, siSoLop: siSoLop, siSoKhoi: siSoKhoi };
+}
+
+/** Ghi bảng hạng xuống tab XEP_HANG (dữ liệu dẫn xuất, ghi lại mỗi lần đồng bộ) */
+function ghiBangHang(ss, bang) {
+  const sh = taoTabVoiHeader(ss, TAB.XEP_HANG, HEADER_XEP_HANG);
+  const hangKhoi = {};
+  Object.keys(bang.khoi).forEach(function (k) {
+    bang.khoi[k].forEach(function (x) { hangKhoi[x.ma] = x.hang; });
+  });
+
+  const dong = [];
+  Object.keys(bang.lop).sort(function (a, b) { return SAP_XEP_VI.compare(a, b); }).forEach(function (l) {
+    bang.lop[l].forEach(function (x) {
+      dong.push([
+        x.ma, x.ten, l, x.khoi, x.tbm, x.soMon, x.hang,
+        bang.siSoLop[l] || 0, hangKhoi[x.ma] === undefined ? '' : hangKhoi[x.ma],
+        bang.siSoKhoi[x.khoi] || 0,
+      ]);
+    });
+  });
+
+  sh.clearContents();
+  sh.getRange(1, 1, 1, HEADER_XEP_HANG.length).setValues([HEADER_XEP_HANG])
+    .setFontWeight('bold').setBackground('#dbeafe');
+  if (dong.length) sh.getRange(2, 1, dong.length, HEADER_XEP_HANG.length).setValues(dong);
+  sh.setFrozenRows(1);
+  // Cột mã để dạng CHỮ để không mất số 0 đầu
+  datDinhDangChu(sh, [1], Math.max(dong.length + 100, 500));
+  return dong.length;
+}
+
+/** Đọc bảng hạng đã ghi sẵn ở tab XEP_HANG */
+function tuBangHang(vals) {
+  const lop = {}, khoi = {}, siSoLop = {}, siSoKhoi = {};
+  vals.forEach(function (r) {
+    const ma = normId(r[0]);
+    if (!ma) return;
+    const l = String(r[2] || '').trim();
+    const k = String(r[3] || '').trim();
+    const tbm = (r[4] === '' || r[4] === null) ? null : Number(r[4]);
+    const soMon = Number(r[5]) || 0;
+    const hangLop = Number(r[6]) || null;
+    const ten = suaLoiFont(String(r[1] || ''));
+    if (l) {
+      (lop[l] = lop[l] || []).push({ ma: ma, ten: ten, lop: l, tbm: tbm, soMon: soMon, hang: hangLop });
+      siSoLop[l] = Number(r[7]) || 0;
+    }
+    if (k) {
+      (khoi[k] = khoi[k] || []).push({ ma: ma, ten: ten, lop: l, tbm: tbm, soMon: soMon, hang: Number(r[8]) || null });
+      siSoKhoi[k] = Number(r[9]) || 0;
+    }
+  });
+  // Bảng ghi theo lớp nên mảng khối bị trộn → sắp lại theo hạng
+  Object.keys(khoi).forEach(function (k) {
+    khoi[k].sort(function (a, b) { return (a.hang || 1e9) - (b.hang || 1e9); });
+  });
+  return { lop: lop, khoi: khoi, siSoLop: siSoLop, siSoKhoi: siSoKhoi };
+}
+
+/** Số dòng dữ liệu điểm hiện có (1 lời gọi rất rẻ, dùng làm dấu hiệu "bảng hạng còn mới") */
+function soDongDiem(ss) {
+  const sh = ss.getSheetByName(TAB.DIEM_TONG);
+  return sh ? Math.max(sh.getLastRow() - 1, 0) : 0;
+}
+
+/**
+ * Bảng hạng đã ghi sẵn có còn khớp dữ liệu điểm hiện tại không?
+ * So 3 thứ: thời điểm cập nhật điểm, năm học/học kỳ, và số dòng điểm
+ * (bắt được cả trường hợp thêm/xóa dòng mà chưa kịp đồng bộ).
+ */
+function xepHangConMoi(ss) {
+  const meta = docMeta(ss);
+  const sh = ss.getSheetByName(TAB.XEP_HANG);
+  if (!sh || sh.getLastRow() < 2) return false;
+  const nh = meta.NAM_HOC || CAU_HINH_MAC_DINH.NAM_HOC;
+  const hk = meta.HOC_KY_LOC || CAU_HINH_MAC_DINH.HOC_KY_LOC;
+  return String(meta.XH_CAP_NHAT || '') === String(meta.CAP_NHAT || '')
+    && String(meta.XH_NAM_HOC || '') === String(nh)
+    && String(meta.XH_HOC_KY || '') === String(hk)
+    && String(meta.XH_SO_DONG || '') === String(soDongDiem(ss));
+}
+
+/** Tính lại và ghi bảng hạng (gọi lúc đồng bộ / sau khi sửa điểm) */
+function capNhatXepHang(ss) {
+  const meta = docMeta(ss);
+  const nh = meta.NAM_HOC || CAU_HINH_MAC_DINH.NAM_HOC;
+  const hk = meta.HOC_KY_LOC || CAU_HINH_MAC_DINH.HOC_KY_LOC;
+  const bang = tinhBangHang(ss, nh, hk);
+  const soDong = ghiBangHang(ss, bang);
+  ghiMeta(ss, 'XH_CAP_NHAT', String(meta.CAP_NHAT || ''));
+  ghiMeta(ss, 'XH_NAM_HOC', nh);
+  ghiMeta(ss, 'XH_HOC_KY', hk);
+  ghiMeta(ss, 'XH_SO_DONG', String(soDongDiem(ss)));
+  return soDong;
+}
+
+/**
+ * Lấy bảng hạng: ưu tiên bản đã ghi sẵn ở tab XEP_HANG (1 lần đọc nhỏ),
+ * chỉ tính lại từ DIEM_TONG khi bảng chưa có hoặc đã cũ.
+ * Trước đây mỗi lần cache hết hạn lại quét toàn bộ DIEM_TONG (~150.000 ô)
+ * ngay trong lúc học sinh đang chờ → đây là nguyên nhân chậm 15 giây.
+ */
+function docBangHang(ss, namHoc, hocKy) {
+  if (xepHangConMoi(ss)) {
+    const sh = ss.getSheetByName(TAB.XEP_HANG);
+    const vals = sh.getRange(2, 1, sh.getLastRow() - 1, HEADER_XEP_HANG.length).getValues();
+    return tuBangHang(vals);
+  }
+  const bang = tinhBangHang(ss, namHoc, hocKy);
+  try {
+    ghiBangHang(ss, bang);
+    const meta = docMeta(ss);
+    ghiMeta(ss, 'XH_CAP_NHAT', String(meta.CAP_NHAT || ''));
+    ghiMeta(ss, 'XH_NAM_HOC', namHoc || '');
+    ghiMeta(ss, 'XH_HOC_KY', hocKy || '');
+    ghiMeta(ss, 'XH_SO_DONG', String(soDongDiem(ss)));
+  } catch (e) { /* ghi không được thì vẫn trả kết quả đã tính */ }
+  return bang;
 }
 
 /**
  * Thứ hạng của một học sinh trong LỚP và trong KHỐI + top 5 mỗi phạm vi.
- * Kết quả được đệm 10 phút theo từng lớp/khối nên chỉ lần tra cứu đầu tiên
- * của mỗi lớp phải quét bảng điểm; các lượt sau lấy từ bộ đệm.
+ * Đọc từ bảng hạng tính sẵn; bộ đệm 10 phút chỉ để khỏi đọc lại Sheet.
  */
 function layXepHang(ss, namHoc, hocKy, ma, lop, khoi) {
   const cache = CacheService.getScriptCache();
   const theHe = PropertiesService.getScriptProperties().getProperty('CACHE_GEN') || '0';
-  const goc = 'XH:' + theHe + ':' + namHoc + ':' + hocKy + ':';
+  const goc = 'XH2:' + theHe + ':' + namHoc + ':' + hocKy + ':';
 
-  let dsLop = null, dsKhoi = null, siSo = {};
-  try {
-    const a = cache.get(goc + 'L:' + lop);
-    const b = cache.get(goc + 'K:' + khoi);
-    const c = cache.get(goc + 'S');
-    if (a) dsLop = JSON.parse(a);
-    if (b) dsKhoi = JSON.parse(b);
-    if (c) siSo = JSON.parse(c) || {};
-  } catch (e) { /* bộ đệm hỏng → tính lại */ }
+  const docCache = function (khoa) {
+    try {
+      const raw = cache.get(khoa);
+      return raw ? JSON.parse(raw) : null;
+    } catch (e) { return null; }
+  };
+
+  // Lớp và khối được đệm RIÊNG, mỗi bản ghi đã kèm hạng của đúng phạm vi đó.
+  let dsLop = docCache(goc + 'L:' + lop);
+  let dsKhoi = docCache(goc + 'K:' + khoi);
+  let siSoLop = Number(cache.get(goc + 'S:' + lop)) || 0;
+  let siSoKhoi = Number(cache.get(goc + 'SK:' + khoi)) || 0;
 
   if (!dsLop || !dsKhoi) {
-    const kq = tinhTbmToanTruong(ss, namHoc, hocKy);
-    siSo = kq.siSo || {};
-    const theoLop = {}, theoKhoi = {};
-    kq.ds.forEach(function (x) {
-      if (x.lop) (theoLop[x.lop] = theoLop[x.lop] || []).push(x);
-      if (x.khoi) (theoKhoi[x.khoi] = theoKhoi[x.khoi] || []).push(x);
-    });
-    Object.keys(theoLop).forEach(function (l) {
-      xepHangDanhSach(theoLop[l]);
-      try { cache.put(goc + 'L:' + l, JSON.stringify(theoLop[l]), 600); } catch (e) {}
-    });
-    Object.keys(theoKhoi).forEach(function (k) {
-      xepHangDanhSach(theoKhoi[k]);
-      try { cache.put(goc + 'K:' + k, JSON.stringify(theoKhoi[k]), 600); } catch (e) {}
-    });
-    try { cache.put(goc + 'S', JSON.stringify(siSo), 600); } catch (e) {}
-    dsLop = theoLop[lop] || [];
-    dsKhoi = theoKhoi[khoi] || [];
+    const bang = docBangHang(ss, namHoc, hocKy);
+    dsLop = bang.lop[lop] || [];
+    dsKhoi = bang.khoi[khoi] || [];
+    siSoLop = bang.siSoLop[lop] || dsLop.length;
+    siSoKhoi = bang.siSoKhoi[khoi] || dsKhoi.length;
+    try { cache.put(goc + 'L:' + lop, JSON.stringify(dsLop), 600); } catch (e) {}
+    try { cache.put(goc + 'K:' + khoi, JSON.stringify(dsKhoi), 600); } catch (e) {}
+    try { cache.put(goc + 'S:' + lop, String(siSoLop), 600); } catch (e) {}
+    try { cache.put(goc + 'SK:' + khoi, String(siSoKhoi), 600); } catch (e) {}
   }
+
+  dsLop = dsLop || [];
+  dsKhoi = dsKhoi || [];
+  if (!siSoLop) siSoLop = dsLop.length;
+  if (!siSoKhoi) siSoKhoi = dsKhoi.length;
 
   const tim = function (ds, m) {
     for (let i = 0; i < ds.length; i++) if (ds[i].ma === m) return ds[i];
@@ -514,24 +727,24 @@ function layXepHang(ss, namHoc, hocKy, ma, lop, khoi) {
   const toiLop = tim(dsLop, ma);
   const toiKhoi = tim(dsKhoi, ma);
 
-  // Sĩ số khối = tổng sĩ số các lớp thuộc khối đó
-  const lopsKhoi = {};
-  dsKhoi.forEach(function (x) { if (x.lop) lopsKhoi[x.lop] = 1; });
-  const siSoKhoi = Object.keys(lopsKhoi).reduce(function (s, l) {
-    return s + (siSo[l] || 0);
-  }, 0) || dsKhoi.length;
-
+  // "Top 5" = mọi em có hạng ≤ 5. Nếu vị trí thứ 5 có nhiều em đồng hạng thì
+  // lấy hết nhóm đó (danh sách có thể dài hơn 5 dòng) — không cắt oan học sinh
+  // chỉ vì trùng điểm với bạn.
   const top = function (ds) {
-    return ds.slice(0, 5).map(function (x) {
-      return { ma: x.ma, ten: x.ten, lop: x.lop, tbm: x.tbm, hang: x.hang };
-    });
+    const ra = [];
+    for (let i = 0; i < ds.length; i++) {
+      const h = ds[i].hang;
+      if (h === null || h === undefined || h > 5) break;
+      ra.push({ ma: ds[i].ma, ten: ds[i].ten, lop: ds[i].lop, tbm: ds[i].tbm, hang: h });
+    }
+    return ra;
   };
 
   return {
     ma: ma,
     tbmTong: toiLop ? toiLop.tbm : null,
     soMon: toiLop ? toiLop.soMon : 0,
-    lop: { ten: lop, hang: toiLop ? toiLop.hang : null, siSo: siSo[lop] || dsLop.length },
+    lop: { ten: lop, hang: toiLop ? toiLop.hang : null, siSo: siSoLop },
     khoi: { ten: khoi, hang: toiKhoi ? toiKhoi.hang : null, siSo: siSoKhoi },
     topLop: top(dsLop),
     topKhoi: top(dsKhoi),
@@ -632,6 +845,7 @@ function xoaToanBoDiem() {
   ghiBangDiem(shDt, []);
   bumpTheHe();
   ghiMeta(ss, 'CAP_NHAT', bayGio() + ' (đã xóa toàn bộ điểm)');
+  try { capNhatXepHang(ss); } catch (e) { console.error('Cập nhật bảng hạng: ' + e); }
   ghiNhatKy('Xóa điểm', 'Xóa toàn bộ điểm học sinh', '');
   return { ok: true, msg: 'Đã xóa TOÀN BỘ điểm. Hồ sơ học sinh (HOSO) được giữ nguyên.' };
 }
@@ -729,7 +943,59 @@ function layCauHinhCongKhai() {
     namHoc:    meta.NAM_HOC || CAU_HINH_MAC_DINH.NAM_HOC,
     capNhat:   meta.CAP_NHAT || '',
     ghiChu:    sachVanBan(meta.GHI_CHU, CAU_HINH_MAC_DINH.GHI_CHU),
+    // Trang tra cứu dựa vào cờ này để tự hiển thị 404 khi đang bảo trì
+    baoTri:    laBat(meta.BAO_TRI),
   };
+}
+
+/* ================= 4) CHẾ ĐỘ BẢO TRÌ ================= */
+
+/** Cờ bật/tắt: chấp nhận 1/0, true/false, bật/tắt, on/off */
+function laBat(v) {
+  const s = String(v == null ? '' : v).trim().toLowerCase();
+  return s === '1' || s === 'true' || s === 'bat' || s === 'bật' || s === 'on';
+}
+
+/**
+ * Chế độ bảo trì đang bật?
+ * Lưu ở tab META (khóa BAO_TRI) nên trạng thái sống qua mọi lần deploy và mọi
+ * phiên bản code — không phụ thuộc bộ đệm.
+ */
+function dangBaoTri() {
+  try {
+    return laBat(docMeta(moSheet()).BAO_TRI);
+  } catch (e) {
+    // Không đọc được cấu hình (sai SHEET_ID, mất quyền...) thì KHÔNG chặn người dùng,
+    // để trang tra cứu vẫn báo lỗi rõ ràng thay vì giả vờ 404.
+    return false;
+  }
+}
+
+/** Bật/tắt bảo trì — chỉ gọi được qua route có token admin */
+function datBaoTri(bat) {
+  const ss = moSheet();
+  ghiMeta(ss, 'BAO_TRI', bat ? '1' : '0');
+  bumpTheHe(); // bỏ mọi kết quả tra cứu đang đệm
+  ghiNhatKy('Bảo trì', bat
+    ? 'BẬT chế độ bảo trì — mọi trang người dùng trả về 404'
+    : 'TẮT chế độ bảo trì — trang tra cứu hoạt động lại', '');
+  return {
+    ok: true,
+    baoTri: !!bat,
+    msg: bat
+      ? 'Đã BẬT bảo trì: trang tra cứu trả về lỗi 404.'
+      : 'Đã TẮT bảo trì: trang tra cứu hoạt động lại bình thường.',
+  };
+}
+
+/** Phản hồi 404 dùng chung cho mọi yêu cầu bị chặn khi đang bảo trì */
+function traVe404() {
+  return { error: 'Not Found', code: 'NOT_FOUND', status: 404 };
+}
+
+/** Route tối thiểu vẫn phải chạy khi bảo trì (để admin đăng nhập và trang tự nhận biết) */
+function duocVaoKhiBaoTri(action) {
+  return action === 'login' || action === 'version' || action === 'config';
 }
 
 /* ========================= 3) XÁC THỰC ADMIN ========================= */
@@ -880,6 +1146,7 @@ function layDashboard() {
 
   return {
     ok: true,
+    baoTri: laBat(meta.BAO_TRI),
     danhMuc: dm,
     meta: {
       TEN_TRUONG: sachVanBan(meta.TEN_TRUONG, CAU_HINH_MAC_DINH.TEN_TRUONG),
@@ -964,6 +1231,7 @@ function napDiemTuFile(d) {
 
   ghiMeta(ss, 'CAP_NHAT', capNhat);
   bumpTheHe();
+  try { capNhatXepHang(ss); } catch (e) { console.error('Cập nhật bảng hạng: ' + e); }
   try { guiThongBaoDiemMoi(nhomThayThe, namHoc, String(d.hocKy || 'HK1'), ss); } catch (e) { console.error(e); }
   ghiNhatKy('Nạp điểm', 'Nạp ' + hangMoi.length + ' điểm (' + Object.keys(nhomThayThe).length + ' nhóm)', hangMoi.length);
   const soNhom = Object.keys(nhomThayThe).length;
@@ -1088,9 +1356,20 @@ function xuLyDongBo() {
 /** Gộp lại TOÀN BỘ (nút "Đồng bộ ngay" + trigger an toàn mỗi 6 giờ) */
 function dongBoTatCa(ghiLog) {
   const ss = moSheet();
+  suaDinhDangCotDiemMotLan(ss); // việc nặng, chỉ chạy tối đa 1 lần/ngày và KHÔNG ở đường tra cứu
   const kq = dongBoNhieuTab(ss, docDanhMuc(ss), ghiLog === true);
   if (kq && !kq.error) layVaXoaDirty(); // mọi thay đổi đã được gộp
   return kq;
+}
+
+/** Chữa định dạng cột điểm tối đa 1 lần/ngày (trước đây chạy ở mọi request) */
+function suaDinhDangCotDiemMotLan(ss) {
+  const cache = CacheService.getScriptCache();
+  if (cache.get('FMT_DA_SUA')) return;
+  try {
+    suaDinhDangCotDiem(ss);
+    cache.put('FMT_DA_SUA', '1', 86400);
+  } catch (e) { console.error('Sửa định dạng cột điểm: ' + e); }
 }
 
 /**
@@ -1145,6 +1424,11 @@ function dongBoNhieuTab(ss, dsDm, ghiLog) {
       if (upsertHoso(ss, hosoItems)) coDoi = true;
       ghiTrangThaiDanhMuc(ss, trangThai);
       if (coDoi) bumpTheHe();
+      // Tính sẵn bảng hạng ngay tại đây để lượt tra cứu không phải quét DIEM_TONG.
+      // Chỉ làm khi dữ liệu vừa đổi hoặc bảng hạng chưa có/chưa khớp.
+      if (coDoi || !xepHangConMoi(ss)) {
+        try { capNhatXepHang(ss); } catch (e) { console.error('Cập nhật bảng hạng: ' + e); }
+      }
     }
 
     if (ghiLog) ghiNhatKy('Đồng bộ', 'Đồng bộ ' + soTab + ' tab', soTab);
@@ -1522,6 +1806,7 @@ function xoaKhoiDiem(ss, dm) {
   if (vals.length === bang.vals.length) return; // không có dòng nào cần xóa
   ghiBangDiem(bang.sh, vals);
   bumpTheHe();
+  try { capNhatXepHang(ss); } catch (e) { console.error('Cập nhật bảng hạng: ' + e); }
 }
 
 /* ---- danh sách tab "bẩn" (đánh dấu trong onEdit) ---- */
@@ -1581,6 +1866,7 @@ function caiDatHeThong() {
   taoTabVoiHeader(ss, TAB.GVCN, HEADER_GVCN);
   taoTabVoiHeader(ss, TAB.NHAT_KY, HEADER_NHAT_KY);
   taoTabVoiHeader(ss, TAB.THONG_KE, HEADER_THONG_KE);
+  taoTabVoiHeader(ss, TAB.XEP_HANG, HEADER_XEP_HANG);
 
   const meta = ss.getSheetByName(TAB.META) || ss.insertSheet(TAB.META);
   if (meta.getLastRow() === 0) {
@@ -2178,9 +2464,13 @@ function nangCapNhatKy(ss) {
   const sh = ss.getSheetByName(TAB.NHAT_KY);
   if (!sh || sh.getLastRow() < 1) return false;
   const lc = Math.max(sh.getLastColumn(), 1);
-  const cu = sh.getRange(1, 1, sh.getLastRow(), lc).getValues();
-  const header = cu[0].map(tenCotChuan);
+  // Đọc DÒNG TIÊU ĐỀ trước. Trước đây hàm này đọc cả bảng nhật ký (hàng chục
+  // nghìn dòng, mỗi lượt tra cứu lại thêm 1 dòng) ở mọi lần kiểm tra cấu trúc
+  // → đây là lý do "có lúc" tra cứu chậm hẳn đi.
+  const header = sh.getRange(1, 1, 1, lc).getValues()[0].map(tenCotChuan);
   if (header.join('|') === HEADER_NHAT_KY.join('|')) return false;
+
+  const cu = sh.getRange(1, 1, sh.getLastRow(), lc).getValues();
 
   const moi = cu.slice(1).map(function (row) {
     const o = {};
@@ -2295,7 +2585,7 @@ function guiThongBaoDiemMoi(nhomThayThe, namHoc, hocKy, ss) {
 /* Kiểm tra/nâng cấp cấu trúc cột chỉ chạy tối đa 1 lần / 30 phút.
    Trước đây việc này chạy ở MỌI request → mỗi thao tác admin phải chờ
    thêm vài giây ghi/đọc Sheet, đó là nguyên nhân trang quản trị bị chậm. */
-const SCHEMA_CO_KEY = 'SCHEMA_OK_V6';
+const SCHEMA_CO_KEY = 'SCHEMA_OK_V7';
 const SCHEMA_CO_GIAY = 1800;
 
 function xoaCoCauTruc() {
@@ -2318,10 +2608,13 @@ function moSheet() {
   try {
     const cache = CacheService.getScriptCache();
     if (!cache.get(SCHEMA_CO_KEY)) {
+      // CHỈ kiểm tra tiêu đề (1 dòng/sheet) — rẻ.
+      // Trước đây khối này còn đọc toàn bộ NHAT_KY và ghi định dạng hàng chục
+      // nghìn ô, khiến lượt tra cứu đầu tiên sau khi cache hết hạn mất 10–15 giây.
+      // Việc sửa định dạng hàng loạt đã chuyển sang lúc đồng bộ / cài đặt.
       damBaoCotNamHoc(ss);
       damBaoCotGvcn(ss);
       nangCapNhatKy(ss);      // nâng nhật ký lên bố cục 7 cột (có tên + lớp)
-      suaDinhDangCotDiem(ss); // chữa cột điểm bị định dạng ngày (8.8 → 08/08/2026)
       cache.put(SCHEMA_CO_KEY, '1', SCHEMA_CO_GIAY);
     }
   } catch (e) {

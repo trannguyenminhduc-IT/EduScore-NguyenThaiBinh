@@ -451,6 +451,37 @@ function suaFont(s){
   catch(e){ return String(s == null ? '' : s); }
 }
 
+/* ---------------- Chế độ bảo trì: hiển thị 404 ---------------- */
+let DA_HIEN_404 = false;
+
+/** Thay toàn bộ trang bằng một trang 404 tối giản (không lộ nội dung tra cứu) */
+function hienThi404(){
+  if (DA_HIEN_404) return;
+  DA_HIEN_404 = true;
+  try {
+    document.title = '404 Not Found';
+    document.head.innerHTML = '<meta charset="utf-8">'
+      + '<meta name="viewport" content="width=device-width,initial-scale=1">'
+      + '<meta name="robots" content="noindex,nofollow">'
+      + '<title>404 Not Found</title>';
+    document.body.className = '';
+    document.body.style.margin = '0';
+    document.body.innerHTML = '<div style="min-height:100vh;display:flex;flex-direction:column;'
+      + 'align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box;'
+      + 'background:#fff;color:#111;font-family:system-ui,-apple-system,\'Segoe UI\',Roboto,Arial,sans-serif">'
+      + '<div style="font-size:76px;font-weight:800;letter-spacing:-3px;line-height:1">404</div>'
+      + '<p style="margin:16px 0 0;font-size:15px;color:#666">This page could not be found.</p>'
+      + '</div>';
+  } catch(e){
+    location.replace('about:blank');
+  }
+}
+
+/** Yêu cầu bị chặn vì bảo trì? (backend trả code NOT_FOUND) */
+function laPhanHoi404(payload){
+  return !!(payload && payload.code === 'NOT_FOUND');
+}
+
 /* ---------------- Trạng thái ---------------- */
 function showStatus(type, html){
   const card = $('statusCard');
@@ -754,7 +785,7 @@ function hienThiXepHang(xh){
 
   if (oTbm){
     oTbm.textContent = (xh.tbmTong === null || xh.tbmTong === undefined)
-      ? '—' : Number(xh.tbmTong).toFixed(1);
+      ? '—' : Number(xh.tbmTong).toFixed(2);
   }
 
   if (chip && xh.lop && xh.lop.hang){
@@ -775,13 +806,22 @@ function xemXepHang(loai){
   const tenPhamVi = (laKhoi ? 'khối ' : 'lớp ') + (phamVi.ten || '');
 
   $('rankTitle').textContent = laKhoi ? '⭐ Top 5 cao nhất khối' : '🏆 Top 5 cao nhất lớp';
+  // Ghi chú minh bạch: vì sao danh sách dài hơn 5 dòng, và vì sao có em cùng hạng
+  const demHang = {};
+  ds.forEach(function (x) { demHang[x.hang] = (demHang[x.hang] || 0) + 1; });
+  const coDongHang = Object.keys(demHang).some(function (k) { return demHang[k] > 1; });
+  const ghiChu = [];
+  if (ds.length > 5) ghiChu.push(ds.length + ' em, do đồng hạng ở vị trí thứ 5');
+  if (coDongHang) ghiChu.push('các em cùng điểm được xếp đồng hạng');
   $('rankSub').textContent = ds.length
-    ? ('Theo TBM TỔNG trong ' + tenPhamVi + ' — ' + (phamVi.siSo || 0) + ' học sinh')
+    ? ('Theo TBM TỔNG trong ' + tenPhamVi + ' — ' + (phamVi.siSo || 0) + ' học sinh'
+        + (ghiChu.length ? ' · ' + ghiChu.join(' · ') : ''))
     : ('Chưa có dữ liệu xếp hạng cho ' + tenPhamVi + '.');
 
   $('rankList').innerHTML = ds.map(function (x) {
     const laToi = String(x.ma) === String(xh.ma);
-    const diem = (x.tbm === null || x.tbm === undefined) ? '—' : Number(x.tbm).toFixed(1);
+    // 2 chữ số thập phân, không rút gọn về 1 số lẻ: 9.28 và 9.25 phải nhìn ra khác nhau
+    const diem = (x.tbm === null || x.tbm === undefined) ? '—' : Number(x.tbm).toFixed(2);
     return '<div class="rank-row' + (laToi ? ' me' : '') + '">'
       + '<span class="r">' + esc(x.hang) + '</span>'
       + '<span class="n">' + esc(suaFont(x.ten)) + (laToi ? ' <span style="color:var(--blue-700)">(bạn)</span>' : '') + '</span>'
@@ -820,26 +860,17 @@ function performSearch(){
   const query = input.value.replace(/\s+/g,'');
   if (!query){ showStatus('warn','Vui lòng nhập mã định danh để tra cứu!'); input.focus(); return; }
   if (query.length < 8){ showStatus('warn','Mã định danh thường có 10–12 chữ số. Bạn vui lòng kiểm tra lại!'); input.focus(); return; }
+  if (!/^[\dA-Za-z]{8,20}$/.test(query)){ showStatus('warn','Mã định danh không hợp lệ. Bạn vui lòng kiểm tra lại!'); input.focus(); return; }
   if (query === lastQuery && $('result').style.display === 'block') return;
 
   lastQuery = query;
   $('result').style.display = 'none';
-  $('searchBtn').disabled = true;
-  showStatus('loading','Đang lấy bảng điểm từ hệ thống, vui lòng đợi vài giây…');
-
-  fetchData(query)
-    .then(payload => {
-      $('searchBtn').disabled = false;
-      if (payload.error){ showStatus('warn', esc(suaFont(payload.error))); return; }
-      pendingPayload = payload;
-      moModalXacMinh();
-      hideStatus();
-    })
-    .catch(err => {
-      $('searchBtn').disabled = false;
-      console.error(err);
-      showStatus('error','Không kết nối được máy chủ. Kiểm tra kết nối mạng và thử lại sau ít phút.');
-    });
+  // KHÔNG gọi máy chủ ở bước này: máy chủ luôn yêu cầu nhập ngày sinh trước khi
+  // trả điểm, nên gọi chỉ tốn thêm một vòng mạng (1–2 giây) mà không đổi kết quả.
+  // Mở thẳng hộp xác minh ngày sinh để tiết kiệm đúng một lần chờ.
+  pendingPayload = { ok: false, needVerify: true };
+  moModalXacMinh();
+  hideStatus();
 }
 
 function moModalXacMinh(){
@@ -890,6 +921,7 @@ function xacMinhVaTraCuu(){
     .then(payload => {
       dangXacMinh = false;
       khoaNut(false);
+      if (laPhanHoi404(payload)){ dongModalXacMinh(); hienThi404(); return; }
       if (!payload || payload.ok === false || payload.error){
         $('verifyErr').textContent = suaFont((payload && payload.error) || 'Mã định danh hoặc ngày sinh không đúng. Vui lòng kiểm tra lại.');
         $('verifyErr').style.display = 'block';
@@ -908,10 +940,6 @@ function xacMinhVaTraCuu(){
         : 'Không kết nối được máy chủ. Kiểm tra mạng và thử lại.';
       $('verifyErr').style.display = 'block';
     });
-}
-
-function fetchData(id){
-  return goiApi(`${CONFIG.SCRIPT_URL}?id=${encodeURIComponent(id)}`, 25);
 }
 
 function resetToSearch(){
@@ -947,10 +975,13 @@ function resetToSearch(){
   // Tải cấu hình do admin đặt trên hệ thống (tên trường, học kỳ, ghi chú...)
   // Nếu không tải được → giữ nguyên cấu hình mặc định trong file.
   if (CONFIG.SCRIPT_URL){
-    fetch(`${CONFIG.SCRIPT_URL}?action=config`)
+    // no-store: trạng thái bảo trì phải luôn là bản mới nhất, không dùng bản lưu sẵn
+    fetch(`${CONFIG.SCRIPT_URL}?action=config`, { cache: 'no-store' })
       .then(r => r.json())
       .then(cfg => {
         if (!cfg || cfg.error) return;
+        // Đang bảo trì → thay cả trang bằng 404, không hiển thị gì khác
+        if (cfg.baoTri){ hienThi404(); return; }
         const ten = suaFont(cfg.tenTruong) || CONFIG.SCHOOL_NAME;
         document.title = `EduScore — Tra cứu kết quả học tập | ${ten}`;
         $('schoolName').textContent = ten;
